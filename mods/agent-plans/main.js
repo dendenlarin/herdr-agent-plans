@@ -4,7 +4,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, terminals, agents, panes, focused, layout, run, theme, shared, setShared, appHome, readTextFile, watchFolder, props, exec, window } from "herdr";
+import { spaces, terminals, agents, panes, focused, layout, run, theme, shared, setShared, appHome, readTextFile, watchFolder, props, exec, window, checking } from "herdr";
 import * as fs from "fs/promises";
 
 const PANEL = "plans";            // tab id in the panel-body stack
@@ -64,6 +64,7 @@ export default class AgentPlans extends View {
   init(_props, cx) {
     if (props()?.button) {
       this.button = true;
+      if (checking()) return;
       // The built-in tab bar remembers the open panel per space only for ids in this list.
       const panels = shared("workspace.panels") ?? ["files", "changes"];
       if (!panels.includes(PANEL)) setShared("workspace.panels", [...panels, PANEL]);
@@ -76,6 +77,7 @@ export default class AgentPlans extends View {
     this.hooks = null;          // plan.py status reply: { claude: {present, connected}, codex: {...} }
     this.hookError = false;     // python3 failed to run
     this.showConnect = false;   // Connect row opened with the gear
+    if (checking()) return;
     this.refresh(cx);
     this.checkHooks(cx);
     // Backup for watchFolder; only a few small files to read. Redraw only on changes.
@@ -135,8 +137,15 @@ export default class AgentPlans extends View {
   // Stage marks, Clear: plan.py edits the plan file under its lock; the folder watch redraws.
   editPlan(cx, key, args) {
     cx.spawn(async (cx) => {
-      try { await exec("python3", [hookScript(), "--terminal", key, ...args]); } catch {}
-      this.refresh(cx);
+      try {
+        const r = await exec("python3", [hookScript(), "--terminal", key, ...args]);
+        if (r.code !== 0) throw new Error(r.stderr.trim() || r.stdout.trim() || `Exit code ${r.code}`);
+        this.editError = null;
+        this.refresh(cx);
+      } catch (e) {
+        this.editError = `Couldn't edit plan. ${e.message ?? e}`;
+      }
+      cx.notify();
     });
   }
 
@@ -399,6 +408,8 @@ export default class AgentPlans extends View {
       .when(list.length > 1, (el) => el.child(this.chips(t, list, selected, tab.id)))
       .child(v_flex().id("ap-scroll").flex_1().min_h(0).px(12).pb(12).overflow_y_scrollbar()
         .child(selected ? this.plan(t, selected) : this.empty(t)))
+      .when(Boolean(this.editError), (el) => el.child(div().px(18).py(8).text_size(12)
+        .text_color(t.blocked).whitespace_normal().child(this.editError)))
       .when(Boolean(row), (el) => el.child(row));
   }
 }

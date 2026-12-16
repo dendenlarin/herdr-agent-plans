@@ -3,12 +3,15 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
+from unittest.mock import patch
 import tempfile
 import time
 import unittest
 
 HOOK = os.path.join(os.path.dirname(__file__), "..", "mods", "agent-plans", "hook", "plan.py")
 sys.path.insert(0, os.path.dirname(HOOK))
+import plan  # noqa: E402
 from plan import parse_markdown_plan  # noqa: E402
 
 
@@ -50,6 +53,17 @@ class Hook(unittest.TestCase):
     def tearDown(self):
         self.home.cleanup()
 
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_debug_log_is_opt_in_and_private(self):
+        log = Path(self.plans) / ".log" / "events.jsonl"
+        self.env.pop("AGENT_PLANS_DEBUG", None)
+        self.approve()
+        self.assertFalse(log.exists())
+        self.env["AGENT_PLANS_DEBUG"] = "1"
+        self.approve()
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(log.read_text())["data"]["tool_name"], "ExitPlanMode")
+
     def run_hook(self, event):
         r = subprocess.run([sys.executable, HOOK, "claude"], input=json.dumps(event),
                            capture_output=True, text=True, env=self.env, check=True)
@@ -87,31 +101,18 @@ class Hook(unittest.TestCase):
         self.run_hook({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode", "session_id": session,
                        "tool_input": {"plan": "# T\n## Step 1. A\n## Step 2. B\n## Verification\n"}})
 
-    def test_stop_finishes_only_the_last_open_stage(self):
+    def test_claude_stop_leaves_last_stage_open(self):
         self.approve()
-        stop = {"hook_event_name": "Stop", "session_id": "s"}
-        self.run_hook(stop)  # stage 1 still open: nothing to finish
-        self.assertEqual(self.plan(), ["in_progress", "pending", "pending"])
-        self.cli("next"), self.cli("next")
-        self.run_hook({**stop, "session_id": "other"})  # another session's Stop leaves it alone
+        self.cli("next")
+        self.cli("next")
+        self.run_hook({"hook_event_name": "Stop", "session_id": "s"})
         self.assertEqual(self.plan(), ["completed", "completed", "in_progress"])
-        self.run_hook(stop)
-        self.assertEqual(self.plan(), ["completed", "completed", "completed"])
 
     def test_stop_leaves_todos_alone(self):
         self.run_hook({"hook_event_name": "PostToolUse", "tool_name": "TodoWrite", "session_id": "s",
                        "tool_input": {"todos": [{"content": "a", "status": "in_progress"}]}})
         self.run_hook({"hook_event_name": "Stop", "session_id": "s"})
         self.assertEqual(self.plan(), ["in_progress"])
-
-    def test_codex_stop_finishes_last_stage(self):
-        run = lambda e: subprocess.run([sys.executable, HOOK, "codex"], input=json.dumps(e), text=True,
-                                       env=self.env, check=True)
-        run({"hook_event_name": "Stop", "session_id": "s",
-             "last_assistant_message": "<proposed_plan>\n# T\n## Step 1. A\n## Step 2. B\n</proposed_plan>"})
-        self.cli("next")
-        run({"hook_event_name": "Stop", "session_id": "s2", "last_assistant_message": "Done."})
-        self.assertEqual(self.plan(), ["completed", "completed"])
 
     def test_done_and_toggle(self):
         self.approve()
@@ -128,47 +129,166 @@ class Hook(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.plans, "t1.json")))
 
 
-class Connect(unittest.TestCase):
-    def test_older_hook_set_is_outdated(self):
-        import plan
-        with tempfile.TemporaryDirectory() as d:
-            plan.CLAUDE_CFG = os.path.join(d, "settings.json")
-            plan.CODEX_HOME, plan.CODEX_CFG = d, os.path.join(d, "config.toml")
-            plan.claude_set(True), plan.codex_set(True)
-            st = plan.hook_status()
-            self.assertTrue(st["claude"]["connected"] and st["codex"]["connected"])
-            self.assertFalse(st["claude"]["outdated"] or st["codex"]["outdated"])
-            with open(plan.CLAUDE_CFG) as f:
-                cfg = json.load(f)
-            del cfg["hooks"]["Stop"]  # as connected before Stop was added
-            with open(plan.CLAUDE_CFG, "w") as f:
-                json.dump(cfg, f)
-            self.assertTrue(plan.hook_status()["claude"]["outdated"])
-            plan.claude_set(True)
-            self.assertFalse(plan.hook_status()["claude"]["outdated"])
+class Codex(unittest.TestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(plan, "PLANS", home))
 
-    def test_codex_tables_inside_our_markers_survive(self):
-        import plan
-        with tempfile.TemporaryDirectory() as d:
-            plan.CODEX_HOME, plan.CODEX_CFG = d, os.path.join(d, "config.toml")
-            with open(plan.CODEX_CFG, "w") as f:
-                f.write('model = "x"\n')
-            plan.codex_set(True)
-            with open(plan.CODEX_CFG) as f:
-                text = f.read()
-            # Codex rewrites its config and appends its own tables before our end marker.
-            foreign = '[hooks.state]\n\n[mcp_servers.repl]\ncommand = "node"\n'
-            text = text.replace(plan.CODEX_END, foreign + plan.CODEX_END)
-            with open(plan.CODEX_CFG, "w") as f:
-                f.write(text)
-            self.assertFalse(plan.hook_status()["codex"]["outdated"])
-            plan.codex_set(False)
-            with open(plan.CODEX_CFG) as f:
-                text = f.read()
-            self.assertNotIn(plan.MARK, text)
-            self.assertNotIn(plan.CODEX_END, text)
-            self.assertIn('model = "x"', text)
-            self.assertIn('[mcp_servers.repl]\ncommand = "node"', text)
+    def event(self, event, session="original", **fields):
+        plan.from_codex({"hook_event_name": event, "session_id": session, **fields}, "t1")
+
+    def proposal(self):
+        self.event("Stop", last_assistant_message="<proposed_plan>\n# Old\n## Build\n- old detail\n</proposed_plan>")
+
+    def test_stop_without_proposal_leaves_last_stage_open(self):
+        self.proposal()
+        for session in ("original", "other"):
+            self.event("Stop", session, last_assistant_message="Done.")
+        self.assertEqual(plan.load("t1")["steps"][0]["status"], "in_progress")
+        self.assertFalse(plan.codex_needs_terminal({"hook_event_name": "Stop"}))
+
+    def test_reminder_is_session_bound_but_implementation_can_start_a_new_thread(self):
+        self.proposal()
+        with patch.object(plan, "emit_context") as emit:
+            self.event("UserPromptSubmit", "other", prompt="Hello")
+            emit.assert_not_called()
+            self.assertEqual(plan.load("t1")["session"], "original")
+            prompt = plan.IMPLEMENT + ".\n# Fresh\n## Implement\n- New detail"
+            self.event("UserPromptSubmit", "new", prompt=prompt)
+            self.event("UserPromptSubmit", "new", prompt="Continue")
+            emit.assert_called_once()
+        saved = plan.load("t1")
+        self.assertEqual((saved["session"], saved["title"]), ("new", "Fresh"))
+        self.assertEqual(saved["steps"][0]["items"], ["New detail"])
+
+    def test_update_plan_does_not_inherit_matching_steps_from_another_session(self):
+        self.proposal()
+        updates = {"tool_name": "update_plan",
+                   "tool_input": {"plan": [{"step": "Build", "status": "completed"}]}}
+        self.event("PostToolUse", **updates)
+        self.assertEqual(plan.load("t1")["steps"][0]["items"], ["old detail"])
+        self.event("PostToolUse", "new", **updates)
+        saved = plan.load("t1")
+        self.assertEqual((saved["session"], saved["title"]), ("new", ""))
+        self.assertNotIn("items", saved["steps"][0])
+
+    def resolve(self, folders, *, name=None, cwd="/project"):
+        # hc ls reports the agent. hc get has foreground cwd and a potentially stale launch cwd.
+        entries = [{"address": address, "agent": "codex", "state": "live"} for address in folders]
+
+        def run(args, **kwargs):
+            result = {"terminals": entries}
+            if args[1] == "get":
+                address = args[2]
+                folder, title = folders[address]
+                result = {"state": "live", "cwd": "/project", "foreground": {"cwd": folder},
+                          "title": title, "status": {"state": "working" if address == "t1" else "idle"}}
+            return subprocess.CompletedProcess(args, 0, json.dumps(result))
+
+        with (patch.dict(os.environ, {"HC_TERMINAL_ID": "t1"}),
+              patch.object(plan.subprocess, "run", side_effect=run),
+              patch.object(plan, "thread_name", return_value=name)):
+            return plan.codex_terminal({"cwd": cwd})
+
+    def test_inherited_terminal_with_wrong_foreground_cwd_is_ignored(self):
+        self.assertEqual(self.resolve({"t1": ("/elsewhere", ""), "t2": ("/project", "")}), "t2")
+        self.assertIsNone(self.resolve({"t1": (None, "")}))
+        self.assertIsNone(self.resolve({"t1": ("/project", "")}, cwd=""))
+
+    def test_same_folder_requires_unambiguous_title(self):
+        folders = {"t1": ("/project", "⠋ Existing work | project"),
+                   "t2": ("/project", "⠙ Current thread | project")}
+        self.assertIsNone(self.resolve(folders))
+        self.assertEqual(self.resolve(folders, name="current thread"), "t2")
+        self.assertIsNone(self.resolve({**folders, "t3": folders["t2"]}, name="current thread"))
+
+
+class Connect(unittest.TestCase):
+    def setUp(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.claude = home / "settings.json"
+        self.codex = home / "config.toml"
+        self.enterContext(patch.multiple(plan, CLAUDE_CFG=str(self.claude), CODEX_CFG=str(self.codex),
+                                         CODEX_HOME=str(home)))
+
+    def test_claude_mixed_group_preserves_foreign_commands_and_metadata(self):
+        groups = plan.hook_groups("claude")
+        foreign = {"type": "command", "command": "echo agent-plans/hook/plan.py"}
+        mixed = {"matcher": "something-else", "extra": True, "hooks": [plan.command_hook("claude"), foreign]}
+        self.claude.write_text(json.dumps({"hooks": {**groups, "Stop": [mixed]}}))
+        self.assertTrue(plan.hook_status()["claude"]["outdated"])
+        plan.claude_set(True)
+        self.assertFalse(plan.hook_status()["claude"]["outdated"])
+        plan.claude_set(False)
+        self.assertEqual(json.loads(self.claude.read_text()),
+                         {"hooks": {"Stop": [{**mixed, "hooks": [foreign]}]}})
+
+    def test_codex_round_trip_preserves_foreign_lines_and_crlf(self):
+        foreign = ('model = "x"\r\n\r\n\r\n# custom\r\n'
+                   '[[hooks.Stop]]\r\n[[hooks.Stop.hooks]]\r\n'
+                   'type = "command"\r\ncommand = "echo foreign"\r\n')
+        self.codex.write_bytes(foreign.encode())
+        plan.codex_set(True)
+        self.assertTrue(self.codex.read_bytes().startswith(foreign.encode()))
+        plan.codex_set(False)
+        self.assertEqual(self.codex.read_bytes()[:len(foreign)], foreign.encode())
+        self.assertEqual(self.codex.read_bytes()[len(foreign):].strip(), b"")
+
+    def test_codex_mixed_groups_and_tables_inside_markers_survive_update_and_disconnect(self):
+        block = plan.codex_block().replace("timeout = 5", "timeout = 9", 1)
+        foreign = '[[hooks.Stop.hooks]] # foreign command\ntype = "command"\ncommand = "echo foreign"\n'
+        block = block.replace("\n\n[[hooks.UserPromptSubmit]]", "\n" + foreign + "\n[[hooks.UserPromptSubmit]]")
+        tail = '[hooks.state]\n\n[mcp_servers.repl]\ncommand = "node"\n'
+        text = block.replace(plan.CODEX_END, tail + plan.CODEX_END) + "\n"
+        self.codex.write_text(text)
+        self.assertTrue(plan.hook_status()["codex"]["outdated"])
+        plan.codex_set(True)
+        self.assertFalse(plan.hook_status()["codex"]["outdated"])
+        self.assertIn(foreign, self.codex.read_text())
+        plan.codex_set(False)
+        self.assertIn(foreign, self.codex.read_text())
+        self.assertIn(tail, self.codex.read_text())
+        self.assertEqual(plan.parse_codex(self.codex.read_text()), {
+            "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo foreign"}]}], "state": {}},
+            "mcp_servers": {"repl": {"command": "node"}},
+        })
+
+    def test_codex_unsafe_edits_leave_config_and_backup_untouched(self):
+        block = plan.codex_block()
+        for text, on in (
+            ('broken = [\n' + block, True),
+            ('broken = [\n' + block, False),
+            (block.replace("timeout = 5", "timeout = 5 # keep this"), False),
+            (block + "\n" + plan.CODEX_END, False),
+            ('hooks.Stop = []\n', True),
+            ("notes = '''\n" + block + "\n'''\n" + block, False),
+        ):
+            self.codex.write_text(text)
+            with self.subTest(text=text[:50], on=on), self.assertRaises(ValueError):
+                plan.codex_set(on)
+            self.assertEqual(self.codex.read_text(), text)
+            self.assertFalse(Path(str(self.codex) + ".bak-agent-plans").exists())
+
+    def test_codex_mutation_requires_tomllib(self):
+        with patch.dict(sys.modules, {"tomllib": None}):
+            for on in (True, False):
+                with self.assertRaisesRegex(ValueError, "Python 3.11"):
+                    plan.codex_set(on)
+        self.assertFalse(self.codex.exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions and symlinks")
+    def test_config_symlink_mode_and_first_backup_survive(self):
+        target = self.codex.with_name("dotfiles.toml")
+        target.write_text('model = "x"\n')
+        target.chmod(0o640)
+        self.codex.symlink_to(target.name)
+        plan.codex_set(True)
+        plan.codex_set(False)
+        backup = Path(str(self.codex) + ".bak-agent-plans")
+        self.assertTrue(self.codex.is_symlink())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(backup.read_text(), 'model = "x"\n')
 
 
 if __name__ == "__main__":
