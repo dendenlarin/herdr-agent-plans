@@ -20,3 +20,7 @@ jobs:
         with:
           python-version: '3.11'
       - run: python3 -m unittest discover tests
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+      - run: node --test tests/panel.test.mjs

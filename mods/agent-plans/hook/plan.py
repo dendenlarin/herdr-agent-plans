@@ -17,7 +17,7 @@ CLI for agents (the terminal comes from $HC_TERMINAL_ID, or --terminal <id> befo
   plan.py show
 
 Connecting the hooks (used by the Plan panel's agent chips):
-  plan.py status                    {"claude": {"present", "connected", "outdated"}, "codex": {...}}
+  plan.py status                    present, connected, outdated per agent (connected: null with error if unknown)
   plan.py connect claude|codex      add the hooks (backup: <config>.bak-agent-plans)
   plan.py disconnect claude|codex   remove exactly these hooks
 
@@ -68,11 +68,12 @@ def terminal():
     return safe_key(os.environ.get("HC_TERMINAL_ID"))
 
 
-def codex_terminal(data):
-    """Resolve local Codex terminals by foreground cwd, then by a unique thread title."""
+def codex_candidates(data):
+    """Collect live local Codex terminals outside the plan lock. A folder only narrows the search."""
     cwd = data.get("cwd")
-    if not isinstance(cwd, str) or not os.path.isabs(cwd):
-        return None
+    session = data.get("session_id")
+    if not session or not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return []
     cwd = os.path.realpath(cwd)
     hc = shutil.which("hc") or os.path.expanduser("~/.local/bin/hc")
 
@@ -86,23 +87,40 @@ def codex_terminal(data):
         if "/" in address or t.get("state") != "live" or t.get("agent") != "codex":
             continue
         info = run("get", address)
-        fg = (info.get("foreground") or {}).get("cwd")
-        app = (info.get("status") or {}).get("app")
-        if (info.get("state") == "live" and app in (None, "codex") and fg
-                and os.path.realpath(fg) == cwd):
-            found.append((address, info.get("title") or ""))
-    if len(found) == 1:
-        return safe_key(found[0][0])
-    if not found:
-        return None
-    # The title can be truncated. A shared server's inherited ID cannot break ties.
-    name = thread_name(data)
-    matches = []
-    for address, title in found:
-        title = norm(title.split(" | ")[0])
-        if name and len(title) >= 8 and (name == title or name.startswith(title)):
-            matches.append(address)
-    return safe_key(matches[0]) if len(matches) == 1 else None
+        fg = info.get("foreground") or {}
+        if info.get("state") != "live" or not fg.get("cwd") or os.path.realpath(fg["cwd"]) != cwd:
+            continue
+        reports = [r for r in (t, t.get("report"), info, info.get("status"), info.get("report"))
+                   if isinstance(r, dict)]
+        if any(r.get("app") not in (None, "codex") for r in reports):
+            continue
+        sessions = {r[k] for r in reports for k in ("session_id", "thread_id", "session") if r.get(k)}
+        if sessions and sessions != {session}:
+            continue
+        # A shared server can inherit a different terminal's ID.
+        direct = address == terminal() and "--no-daemon" in (fg.get("argv") or [])
+        title = norm((info.get("title") or "").split(" | ")[0])
+        found.append((safe_key(address), bool(sessions), direct, title))
+    return found
+
+
+def codex_terminal(data, candidates=None):
+    """Choose one owner under the lock, including for a new implementation thread."""
+    if candidates is None:
+        candidates = codex_candidates(data)
+    matches = [key for key, reported, _, _ in candidates if reported]
+    if not matches:
+        matches = [key for key, _, direct, _ in candidates if direct]
+    if not matches and any(title for _, _, _, title in candidates):
+        name = thread_name(data)
+        matches = [key for key, _, _, title in candidates
+                   if name and len(title) >= 8 and name.startswith(title)]
+    if not matches:
+        for key, *_ in candidates:
+            saved = load(key) or {}
+            if saved.get("app") == "codex" and saved.get("session") == data["session_id"]:
+                matches.append(key)
+    return matches[0] if len(matches) == 1 else None
 
 
 def thread_name(data):
@@ -296,10 +314,11 @@ def parse_markdown_plan(text):
 
 
 def plan_from_markdown(key, app, session, text, source):
-    """Save the parsed plan with its first stage current; return its steps (empty if none)."""
+    """Keep proposals pending. Start the first stage only for an accepted plan."""
     title, steps = parse_markdown_plan(text)
     if steps:
-        steps[0]["status"] = "in_progress"
+        if source != "proposal":
+            steps[0]["status"] = "in_progress"
         save(key, {"app": app, "session": session, "source": source, "title": title, "steps": steps})
     return steps
 
@@ -315,9 +334,13 @@ PROPOSED = re.compile(r"<proposed_plan>\s*\n(.*?)\n\s*</proposed_plan>", re.S)
 IMPLEMENT = "A previous agent produced the plan below"
 
 
+def is_implementation(data):
+    return re.match(rf"\s*{re.escape(IMPLEMENT)}\b", data.get("prompt") or "") is not None
+
+
 def codex_needs_terminal(data):
     event = data.get("hook_event_name")
-    return (event == "UserPromptSubmit"
+    return ((event == "UserPromptSubmit" and is_implementation(data))
             or (event == "PostToolUse" and data.get("tool_name") == "update_plan")
             or (event == "Stop" and bool(PROPOSED.search(data.get("last_assistant_message") or ""))))
 
@@ -333,21 +356,14 @@ def from_codex(data, key):
         # Codex Plan Mode returns the plan to approve as a <proposed_plan> block in its last message.
         m = PROPOSED.findall(data.get("last_assistant_message") or "")
         if m:
-            plan_from_markdown(key, "codex", session, m[-1], "plan-mode")
+            plan_from_markdown(key, "codex", session, m[-1], "proposal")
         return
 
-    if event == "UserPromptSubmit":
-        prompt = data.get("prompt") or ""
-        if prompt.lstrip().startswith(IMPLEMENT):
-            # The implementation prompt carries the approved plan, even in a new thread.
-            plan_from_markdown(key, "codex", session, prompt, "plan-mode")
-        plan = load(key) or {}
-        if (plan.get("app") == "codex" and plan.get("session") == session
-                and plan.get("source") == "plan-mode" and not plan.get("reminded")
-                and any(s["status"] != "completed" for s in plan["steps"])):
-            plan["reminded"] = True
-            save(key, plan)
-            emit_context("UserPromptSubmit", reminder("codex", plan["steps"]))
+    if event == "UserPromptSubmit" and is_implementation(data):
+        # Only the explicit implementation prompt supplies approved text, even in a new thread.
+        steps = plan_from_markdown(key, "codex", session, data["prompt"], "plan-mode")
+        if steps:
+            emit_context("UserPromptSubmit", reminder("codex", steps))
         return
 
     if event == "PostToolUse" and data.get("tool_name") == "update_plan":
@@ -364,6 +380,8 @@ def from_codex(data, key):
             if all(norm(s["text"]) in by_name for s in new):
                 for s in new:
                     by_name[norm(s["text"])]["status"] = s["status"]
+                if old.get("source") == "proposal":
+                    old["source"] = "update_plan"
                 save(key, old)
                 return
         save(key, {"app": "codex", "session": session, "source": "update_plan",
@@ -575,23 +593,23 @@ def parse_codex(text):
     try:
         import tomllib
     except ImportError:
-        raise ValueError("Python 3.11+ is required to edit Codex hooks") from None
+        raise ValueError("Python 3.11+ with tomllib is required to check or edit Codex hooks") from None
     return tomllib.loads(text)
 
 
 def hook_status():
     status = {}
     for agent, path in (("claude", CLAUDE_CFG), ("codex", CODEX_CFG)):
-        connected = outdated = False
+        result = {"present": os.path.isdir(os.path.dirname(path)), "connected": None, "outdated": False}
         try:
             text = read(path)
             cfg = (json.loads(text) if text.strip() else {}) if agent == "claude" else parse_codex(text)
             ours = split_hooks(cfg, agent)
-            connected = bool(ours)
-            outdated = connected and ours != hook_groups(agent)
-        except (OSError, ValueError, TypeError, AttributeError):
-            pass
-        status[agent] = {"present": os.path.isdir(os.path.dirname(path)), "connected": connected, "outdated": outdated}
+            result["connected"] = bool(ours)
+            result["outdated"] = bool(ours) and ours != hook_groups(agent)
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            result["error"] = f"{os.path.basename(path)}: {e}"
+        status[agent] = result
     return status
 
 
@@ -765,6 +783,8 @@ def edit_plan(cmd, argv, key):
             sys.exit(__doc__)
     else:
         sys.exit(__doc__)
+    if plan.get("source") == "proposal":
+        plan["source"] = "manual"  # an explicit CLI edit starts manual tracking
     # Plan built from Claude tasks: the next TaskUpdate rebuilds steps from tasks, so update them too.
     for s in steps:
         if s.get("id") in plan.get("tasks", {}):
@@ -788,10 +808,12 @@ def main():
                     with locked():
                         from_claude(data, key)
             elif codex_needs_terminal(data):
-                key = codex_terminal(data)  # hc lookup happens before the lock
-                if key:
+                candidates = codex_candidates(data)
+                if candidates:
                     with locked():
-                        from_codex(data, key)
+                        key = codex_terminal(data, candidates)
+                        if key:
+                            from_codex(data, key)
         except Exception as e:  # a hook must never break the agent
             if os.environ.get("AGENT_PLANS_DEBUG"):
                 try:

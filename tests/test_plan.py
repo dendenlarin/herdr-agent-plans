@@ -1,4 +1,5 @@
 """Tests for hook/plan.py. Run from the repo root: python3 -m unittest discover tests"""
+import io
 import json
 import os
 import subprocess
@@ -132,7 +133,8 @@ class Hook(unittest.TestCase):
 class Codex(unittest.TestCase):
     def setUp(self):
         home = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(patch.object(plan, "PLANS", home))
+        self.enterContext(patch.multiple(plan, PLANS=home, CODEX_HOME=home))
+        self.enterContext(patch.dict(os.environ, {"HC_TERMINAL_ID": "t1", "AGENT_PLANS_DEBUG": ""}))
 
     def event(self, event, session="original", **fields):
         plan.from_codex({"hook_event_name": event, "session_id": session, **fields}, "t1")
@@ -140,8 +142,54 @@ class Codex(unittest.TestCase):
     def proposal(self):
         self.event("Stop", last_assistant_message="<proposed_plan>\n# Old\n## Build\n- old detail\n</proposed_plan>")
 
-    def test_stop_without_proposal_leaves_last_stage_open(self):
+    def hook(self, **fields):
+        data = {"session_id": "original", "cwd": "/project", **fields}
+        with (patch.object(sys, "argv", [HOOK, "codex"]),
+              patch.object(sys, "stdin", io.StringIO(json.dumps(data))),
+              patch.object(sys, "stdout", io.StringIO()) as out,
+              self.assertRaises(SystemExit) as exit_hook):
+            plan.main()
+        self.assertEqual(exit_hook.exception.code, 0)
+        return out.getvalue()
+
+    def test_normal_prompts_and_rejections_never_poll_hc_or_nudge_the_agent(self):
+        with patch.object(plan.subprocess, "run") as run, patch.object(plan, "emit_context") as emit:
+            self.assertEqual(self.hook(hook_event_name="UserPromptSubmit", prompt="Hello"), "")
+            self.assertFalse(os.listdir(plan.PLANS))
+            self.proposal()
+            draft = plan.load("t1")
+            self.assertEqual(draft["source"], "proposal")
+            self.assertEqual(draft["steps"][0]["status"], "pending")
+            for prompt in ("I reject this plan. Make another one.", "Continue", "What does " + plan.IMPLEMENT + " mean?"):
+                self.assertEqual(self.hook(hook_event_name="UserPromptSubmit", prompt=prompt), "")
+                self.event("UserPromptSubmit", prompt=prompt)
+            self.assertEqual(self.hook(hook_event_name="Stop", last_assistant_message="Done."), "")
+            self.assertEqual(plan.load("t1"), draft)
+            # Earlier versions saved proposals as plan-mode without a reminder.
+            plan.save("t1", {**draft, "source": "plan-mode"})
+            self.event("UserPromptSubmit", prompt="I reject this plan.")
+            emit.assert_not_called()
+            run.assert_not_called()
+
+    def test_explicit_cli_edit_starts_manual_tracking_without_a_reminder(self):
         self.proposal()
+        with patch.object(sys, "stdout", io.StringIO()), patch.object(plan, "emit_context") as emit:
+            plan.cli(["--terminal", "t1", "next"])
+            emit.assert_not_called()
+        self.assertEqual(plan.load("t1")["source"], "manual")
+        self.assertEqual(plan.load("t1")["steps"][0]["status"], "in_progress")
+
+    def test_incomplete_implementation_prompt_cannot_approve_a_saved_draft(self):
+        self.proposal()
+        draft = plan.load("t1")
+        with patch.object(plan, "emit_context") as emit:
+            self.event("UserPromptSubmit", prompt=plan.IMPLEMENT)
+            emit.assert_not_called()
+        self.assertEqual(plan.load("t1"), draft)
+
+    def test_stop_without_proposal_leaves_last_stage_open(self):
+        with patch.object(plan, "emit_context"):
+            self.event("UserPromptSubmit", prompt=plan.IMPLEMENT + ".\n# T\n## Build")
         for session in ("original", "other"):
             self.event("Stop", session, last_assistant_message="Done.")
         self.assertEqual(plan.load("t1")["steps"][0]["status"], "in_progress")
@@ -153,12 +201,15 @@ class Codex(unittest.TestCase):
             self.event("UserPromptSubmit", "other", prompt="Hello")
             emit.assert_not_called()
             self.assertEqual(plan.load("t1")["session"], "original")
-            prompt = plan.IMPLEMENT + ".\n# Fresh\n## Implement\n- New detail"
+            prompt = "  " + plan.IMPLEMENT + ".\n# Fresh\n## Implement\n- New detail"
             self.event("UserPromptSubmit", "new", prompt=prompt)
             self.event("UserPromptSubmit", "new", prompt="Continue")
             emit.assert_called_once()
+            self.assertIn("1. Implement", emit.call_args.args[1])
+            self.assertIn("update_plan", emit.call_args.args[1])
         saved = plan.load("t1")
         self.assertEqual((saved["session"], saved["title"]), ("new", "Fresh"))
+        self.assertEqual(saved["steps"][0]["status"], "in_progress")
         self.assertEqual(saved["steps"][0]["items"], ["New detail"])
 
     def test_update_plan_does_not_inherit_matching_steps_from_another_session(self):
@@ -166,13 +217,15 @@ class Codex(unittest.TestCase):
         updates = {"tool_name": "update_plan",
                    "tool_input": {"plan": [{"step": "Build", "status": "completed"}]}}
         self.event("PostToolUse", **updates)
+        self.assertEqual(plan.load("t1")["source"], "update_plan")
+        self.assertEqual(plan.load("t1")["steps"][0]["status"], "completed")
         self.assertEqual(plan.load("t1")["steps"][0]["items"], ["old detail"])
         self.event("PostToolUse", "new", **updates)
         saved = plan.load("t1")
         self.assertEqual((saved["session"], saved["title"]), ("new", ""))
         self.assertNotIn("items", saved["steps"][0])
 
-    def resolve(self, folders, *, name=None, cwd="/project"):
+    def mock_hc(self, folders, *, reports=None, direct=False):
         # hc ls reports the agent. hc get has foreground cwd and a potentially stale launch cwd.
         entries = [{"address": address, "agent": "codex", "state": "live"} for address in folders]
 
@@ -181,17 +234,56 @@ class Codex(unittest.TestCase):
             if args[1] == "get":
                 address = args[2]
                 folder, title = folders[address]
-                result = {"state": "live", "cwd": "/project", "foreground": {"cwd": folder},
-                          "title": title, "status": {"state": "working" if address == "t1" else "idle"}}
+                argv = ["codex", "--no-daemon"] if direct else ["codex"]
+                result = {"state": "live", "cwd": "/project", "foreground": {"cwd": folder, "argv": argv},
+                          "title": title, "status": (reports or {}).get(address, {"app": "codex"})}
             return subprocess.CompletedProcess(args, 0, json.dumps(result))
 
-        with (patch.dict(os.environ, {"HC_TERMINAL_ID": "t1"}),
-              patch.object(plan.subprocess, "run", side_effect=run),
-              patch.object(plan, "thread_name", return_value=name)):
-            return plan.codex_terminal({"cwd": cwd})
+        return patch.object(plan.subprocess, "run", side_effect=run)
+
+    def resolve(self, folders, *, name=None, cwd="/project", **kwargs):
+        data = {"cwd": cwd, "session_id": "original"}
+        with self.mock_hc(folders, **kwargs), patch.object(plan, "thread_name", return_value=name):
+            return plan.codex_terminal(data)
+
+    def test_cwd_alone_cannot_claim_a_terminal_or_replace_another_plan(self):
+        folders = {"t1": ("/project", "")}
+        self.assertIsNone(self.resolve(folders))
+        for app in ("codex", "claude-code"):
+            plan.save("t1", {"app": app, "session": "someone-else", "title": "Keep me"})
+            before = plan.load("t1")
+            with self.mock_hc(folders):
+                self.assertEqual(self.hook(hook_event_name="UserPromptSubmit", prompt=plan.IMPLEMENT + "\n## New"), "")
+                self.hook(hook_event_name="PostToolUse", tool_name="update_plan",
+                          tool_input={"plan": [{"step": "New", "status": "in_progress"}]})
+            self.assertEqual(plan.load("t1"), before)
+
+    def test_live_session_and_app_conflicts_override_saved_session_and_title(self):
+        self.proposal()
+        folders = {"t1": ("/project", "Current thread"), "t2": ("/project", "")}
+        self.assertEqual(self.resolve(folders), "t1")
+        for conflict in ({"app": "claude-code"}, {"app": "codex", "session_id": "another"}):
+            self.assertIsNone(self.resolve(folders, name="current thread", reports={"t1": conflict}, direct=True))
+        self.assertEqual(self.resolve(folders, reports={"t2": {"thread_id": "original"}}), "t2")
+        same = {"session_id": "original"}
+        self.assertIsNone(self.resolve(folders, reports={"t1": same, "t2": same}))
+
+    def test_no_daemon_implementation_and_update_in_a_new_thread(self):
+        self.proposal()
+        with self.mock_hc({"t1": ("/project", "")}, direct=True):
+            out = self.hook(hook_event_name="UserPromptSubmit", session_id="new",
+                            prompt=plan.IMPLEMENT + ".\n# Fresh\n## Build\n- New detail")
+            self.assertIn("update_plan", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+            self.hook(hook_event_name="PostToolUse", session_id="new", tool_name="update_plan",
+                      tool_input=json.dumps({"plan": [{"step": "Build", "status": "completed"}]}))
+        saved = plan.load("t1")
+        self.assertEqual((saved["session"], saved["title"]), ("new", "Fresh"))
+        self.assertEqual(saved["steps"], [{"text": "Build", "status": "completed", "items": ["New detail"]}])
 
     def test_inherited_terminal_with_wrong_foreground_cwd_is_ignored(self):
-        self.assertEqual(self.resolve({"t1": ("/elsewhere", ""), "t2": ("/project", "")}), "t2")
+        folders = {"t1": ("/elsewhere", ""), "t2": ("/project", "Current thread")}
+        self.assertIsNone(self.resolve(folders))
+        self.assertEqual(self.resolve(folders, name="current thread"), "t2")
         self.assertIsNone(self.resolve({"t1": (None, "")}))
         self.assertIsNone(self.resolve({"t1": ("/project", "")}, cwd=""))
 
@@ -210,6 +302,28 @@ class Connect(unittest.TestCase):
         self.codex = home / "config.toml"
         self.enterContext(patch.multiple(plan, CLAUDE_CFG=str(self.claude), CODEX_CFG=str(self.codex),
                                          CODEX_HOME=str(home)))
+
+    def test_uninstall_cli_removes_only_our_hooks_and_keeps_backups(self):
+        home = self.codex.parent
+        claude = home / ".claude" / "settings.json"
+        claude.parent.mkdir()
+        claude.write_text('{"theme":"dark"}\n')
+        self.codex.write_text('model = "x"\n')
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "CODEX_HOME": str(home),
+               "HERDR_APP_HOME": str(home / "app")}
+
+        def cli(*args):
+            return json.loads(subprocess.check_output([sys.executable, HOOK, *args], env=env, text=True))
+
+        for agent in ("claude", "codex"):
+            self.assertTrue(cli("connect", agent)[agent]["connected"])
+        for agent in ("claude", "codex"):
+            self.assertIs(cli("disconnect", agent)[agent]["connected"], False)
+        self.assertEqual([s["connected"] for s in cli("status").values()], [False, False])
+        self.assertEqual(json.loads(claude.read_text()), {"theme": "dark"})
+        self.assertEqual(plan.parse_codex(self.codex.read_text()), {"model": "x"})
+        self.assertEqual(Path(str(claude) + ".bak-agent-plans").read_text(), '{"theme":"dark"}\n')
+        self.assertEqual(Path(str(self.codex) + ".bak-agent-plans").read_text(), 'model = "x"\n')
 
     def test_claude_mixed_group_preserves_foreign_commands_and_metadata(self):
         groups = plan.hook_groups("claude")
@@ -269,12 +383,31 @@ class Connect(unittest.TestCase):
             self.assertEqual(self.codex.read_text(), text)
             self.assertFalse(Path(str(self.codex) + ".bak-agent-plans").exists())
 
-    def test_codex_mutation_requires_tomllib(self):
+    def test_broken_config_is_unknown_and_does_not_hide_the_other_agent(self):
+        self.assertIs(plan.hook_status()["codex"]["connected"], False)
+        self.claude.write_text(json.dumps({"hooks": plan.hook_groups("claude")}))
+        text = plan.codex_block() + "\nbroken = ["
+        self.codex.write_text(text)
+        status = plan.hook_status()
+        self.assertTrue(status["claude"]["connected"])
+        self.assertIsNone(status["codex"]["connected"])
+        self.assertIn("config.toml", status["codex"]["error"])
+        self.assertEqual(self.codex.read_text(), text)
+        self.claude.write_text("{")
+        self.assertIsNone(plan.hook_status()["claude"]["connected"])
+        self.assertIn("settings.json", plan.hook_status()["claude"]["error"])
+
+    def test_codex_status_and_mutation_require_tomllib(self):
+        self.codex.write_text(plan.codex_block())
         with patch.dict(sys.modules, {"tomllib": None}):
+            status = plan.hook_status()["codex"]
+            self.assertIsNone(status["connected"])
+            self.assertIn("Python 3.11+", status["error"])
+            self.assertIn("tomllib", status["error"])
             for on in (True, False):
                 with self.assertRaisesRegex(ValueError, "Python 3.11"):
                     plan.codex_set(on)
-        self.assertFalse(self.codex.exists())
+        self.assertEqual(self.codex.read_text(), plan.codex_block())
 
     @unittest.skipIf(os.name == "nt", "POSIX permissions and symlinks")
     def test_config_symlink_mode_and_first_backup_survive(self):
